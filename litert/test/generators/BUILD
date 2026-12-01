@@ -1373,6 +1373,32 @@ cc_test(
 )
 
 cc_library(
+    name = "max_pool_unpool_2d",
+    testonly = True,
+    hdrs = ["max_pool_unpool_2d.h"],
+    deps = [
+        ":common",
+        ":graph_helpers",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_layout",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_detail",
+        "//litert/cc/internal:litert_rng",
+        "//litert/core/model",
+        "//litert/test:simple_buffer",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
+        "//tensor/backends/tflite:arithmetic_tflite",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/types:half",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "generators",
     testonly = True,
     hdrs = ["generators.h"],
@@ -1397,6 +1423,7 @@ cc_library(
         ":indexing",
         ":layer_norm",
         ":logical_bitwise",
+        ":max_pool_unpool_2d",
         ":mean",
         ":moe_experts",
         ":pack_split",
