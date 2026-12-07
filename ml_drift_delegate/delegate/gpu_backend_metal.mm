@@ -80,7 +80,10 @@ GpuBackendMetal::GpuBackendMetal(::ml_drift::metal::MetalDevice* device,
       absl::MutexLock lock(&residency_mutex_);
       residency_runtime_enabled_ = enable_residency_set;
       if (residency_runtime_enabled_ && residency_set_ != nil) {
-        [command_queue_ addResidencySet:residency_set_];
+        if (command_queue_ != nil) {
+          [command_queue_ addResidencySet:residency_set_];
+          residency_queue_attached_ = true;
+        }
         [residency_set_ requestResidency];
         residency_active_ = true;
         start_thread = true;
@@ -134,13 +137,19 @@ void GpuBackendMetal::SetResidencyRuntimeEnabled(bool enabled) {
 
   {
     absl::MutexLock lock(&residency_mutex_);
+    if (enabled && residency_budget_exceeded_) {
+      ABSL_LOG(WARNING) << "Ignoring request to enable Metal residency set because model "
+                           "allocations exceed safe working-set budget.";
+      return;
+    }
     if (residency_runtime_enabled_ == enabled) return;
     residency_runtime_enabled_ = enabled;
     if (enabled) {
       if (!residency_active_) {
         if (@available(macOS 15.0, iOS 18.0, *)) {
-          if (command_queue_ != nil) {
+          if (command_queue_ != nil && !residency_queue_attached_) {
             [command_queue_ addResidencySet:residency_set_];
+            residency_queue_attached_ = true;
           }
           [residency_set_ requestResidency];
           residency_active_ = true;
@@ -149,7 +158,7 @@ void GpuBackendMetal::SetResidencyRuntimeEnabled(bool enabled) {
         }
       }
     } else {
-      if (residency_active_) {
+      if (residency_active_ || residency_queue_attached_) {
         ReleaseResidencyLocked();
         stop_thread = true;
         ABSL_LOG(INFO) << "Metal residency set dynamically disabled.";
@@ -163,6 +172,12 @@ void GpuBackendMetal::SetResidencyRuntimeEnabled(bool enabled) {
   if (stop_thread) {
     StopHeartbeat();
   }
+}
+
+bool GpuBackendMetal::IsResidencyTrackingEnabled() {
+  absl::MutexLock lock(&residency_mutex_);
+  return residency_set_ != nil && !residency_budget_exceeded_ &&
+         (residency_runtime_enabled_ || residency_queue_attached_);
 }
 
 absl::string_view GpuBackendMetal::GetSerializedDataPrefix() { return kSerializedDataPrefix; }
@@ -360,9 +375,7 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
   auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
 
   if (release_data_callback && desc.GetStorageType() == ::ml_drift::TensorStorageType::kBuffer &&
-      (desc.GetDataType() == ::ml_drift::DataType::kUint8 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint4 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint2)) {
+      !desc.GetData().empty()) {
     const uint8_t* data = desc.GetData().data();
     size_t size = desc.GetData().size();
     const uint8_t* raw_data = data - page_adjusted_offset;
@@ -400,8 +413,10 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
 }
 
 absl::Status GpuBackendMetal::ReleaseSpatialTensorMemory(::ml_drift::GpuSpatialTensor* tensor) {
-  auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
-  metal_tensor->Release();
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
+    metal_tensor->Release();
+  }
   return absl::OkStatus();
 }
 
@@ -474,7 +489,7 @@ absl::Status GpuInferenceContextMetal::BindSpatialTensor(::ml_drift::ValueId ten
     ABSL_RETURN_IF_ERROR(ctx_->SetTensor(tensor_id, metal_tensor));
     if (@available(macOS 15.0, iOS 18.0, *)) {
       id<MTLResidencySet> res_set = backend_->residency_set();
-      if (res_set != nil) {
+      if (res_set != nil && backend_->IsResidencyTrackingEnabled()) {
         id<MTLBuffer> new_buffer = metal_tensor != nullptr ? metal_tensor->GetBufferHandle() : nil;
         id<MTLTexture> new_texture =
             metal_tensor != nullptr ? metal_tensor->GetTextureHandle() : nil;
@@ -487,6 +502,7 @@ absl::Status GpuInferenceContextMetal::BindSpatialTensor(::ml_drift::ValueId ten
         }
         if (changed) {
           [res_set commit];
+          backend_->CheckResidencyBudget(/*log_when_within_budget=*/false);
         }
       }
     }
@@ -680,11 +696,54 @@ bool GpuBackendMetal::UpdateResidencyAllocation(id<MTLAllocation> old_alloc,
   return changed;
 }
 
+bool GpuBackendMetal::CheckResidencyBudget(bool log_when_within_budget) {
+  if (residency_set_ == nil) return false;
+  const uint64_t allocated_bytes = [residency_set_ allocatedSize];
+  const uint64_t recommended_max = [device_->device() recommendedMaxWorkingSetSize];
+  // Reserve 15% headroom below Metal's recommendedMaxWorkingSetSize so
+  // residency pinning does not oversubscribe UMA or trigger macOS 15+
+  // IOGPU teardown stalls on 16-24 GB Macs.
+  constexpr uint64_t kBudgetNumerator = 85;
+  constexpr uint64_t kBudgetDenominator = 100;
+  const uint64_t safe_budget = (recommended_max / kBudgetDenominator) * kBudgetNumerator;
+  if (recommended_max > 0 && allocated_bytes > safe_budget) {
+    ABSL_LOG(WARNING) << "Metal Residency Set size (" << allocated_bytes / (1024 * 1024)
+                      << " MiB) exceeds safe working-set budget (" << safe_budget / (1024 * 1024)
+                      << " MiB, 85% of recommendedMaxWorkingSetSize="
+                      << recommended_max / (1024 * 1024)
+                      << " MiB). Disabling residency pinning to prevent UMA thrashing.";
+    {
+      absl::MutexLock lock(&residency_mutex_);
+      residency_budget_exceeded_ = true;
+      residency_runtime_enabled_ = false;
+      ReleaseResidencyLocked();
+      [residency_set_ removeAllAllocations];
+      [residency_set_ commit];
+      residency_allocation_ref_counts_.clear();
+    }
+    StopHeartbeat();
+    return false;
+  }
+  if (log_when_within_budget && allocated_bytes > 0) {
+    ABSL_LOG(INFO) << "Metal Residency Set committed: " << allocated_bytes / (1024 * 1024)
+                   << " MiB (budget " << safe_budget / (1024 * 1024)
+                   << " MiB, recommendedMaxWorkingSetSize=" << recommended_max / (1024 * 1024)
+                   << " MiB).";
+  }
+  return true;
+}
+
 void GpuBackendMetal::PopulateResidencySet(const ::ml_drift::CreateGpuModelInfo& create_info,
                                            ::ml_drift::metal::InferenceContext& metal_ctx) {
   if (residency_set_ == nil) return;
   if (@available(macOS 15.0, iOS 18.0, *)) {
     @autoreleasepool {
+      {
+        absl::MutexLock lock(&residency_mutex_);
+        if (residency_budget_exceeded_) {
+          return;
+        }
+      }
       metal_ctx.AddConstantsToResidencySet(residency_set_);
       for (const auto& [id, tensor] : create_info.external_immutable_tensors) {
         auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
@@ -694,9 +753,21 @@ void GpuBackendMetal::PopulateResidencySet(const ::ml_drift::CreateGpuModelInfo&
         }
       }
       [residency_set_ commit];
+
+      if (!CheckResidencyBudget(/*log_when_within_budget=*/true)) {
+        return;
+      }
+
       bool req_residency = false;
       {
         absl::MutexLock lock(&residency_mutex_);
+        if (!residency_budget_exceeded_ && !residency_queue_attached_ && command_queue_ != nil) {
+          // Attach the committed residency set to the command queue so weights
+          // stay resident across command buffers during active execution
+          // without pinning memory via requestResidency() while idle.
+          [command_queue_ addResidencySet:residency_set_];
+          residency_queue_attached_ = true;
+        }
         req_residency = residency_runtime_enabled_ && residency_active_;
       }
       if (req_residency) {
@@ -750,11 +821,14 @@ void GpuBackendMetal::StopHeartbeat() {
 }
 
 void GpuBackendMetal::ReleaseResidencyLocked() {
-  if (residency_active_) {
-    if (@available(macOS 15.0, iOS 18.0, *)) {
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    if (residency_queue_attached_) {
       if (command_queue_ != nil && residency_set_ != nil) {
         [command_queue_ removeResidencySet:residency_set_];
       }
+      residency_queue_attached_ = false;
+    }
+    if (residency_active_) {
       [residency_set_ endResidency];
       residency_active_ = false;
     }

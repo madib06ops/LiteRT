@@ -147,6 +147,9 @@ class GpuBackendMetal : public GpuBackend {
       const override;
 
   void SetResidencyRuntimeEnabled(bool enabled);
+  // Returns true when residency allocations should be tracked and budget-checked
+  // (either persistent runtime residency or active command-queue residency).
+  bool IsResidencyTrackingEnabled();
 
   // Metal Delegate wait type options.
   GpuDelegateWaitType wait_type() const { return wait_type_; }
@@ -163,6 +166,11 @@ class GpuBackendMetal : public GpuBackend {
   API_AVAILABLE(macos(15.0), ios(18.0))
   bool UpdateResidencyAllocation(id<MTLAllocation> old_alloc,
                                  id<MTLAllocation> new_alloc);
+  // Verifies that the committed residency set stays within the safe fraction of
+  // `recommendedMaxWorkingSetSize`; disables residency pinning if exceeded.
+  // Returns true if within budget, false if residency pinning was disabled.
+  API_AVAILABLE(macos(15.0), ios(18.0))
+  bool CheckResidencyBudget(bool log_when_within_budget = false);
   // Set up a new command queue to the underying Metal command queue.
   void set_command_queue(id<MTLCommandQueue> command_queue) {
     command_queue_ = command_queue;
@@ -212,7 +220,9 @@ class GpuBackendMetal : public GpuBackend {
       ABSL_GUARDED_BY(residency_mutex_);
 
   bool residency_active_ ABSL_GUARDED_BY(residency_mutex_) = false;
+  bool residency_queue_attached_ ABSL_GUARDED_BY(residency_mutex_) = false;
   bool residency_runtime_enabled_ ABSL_GUARDED_BY(residency_mutex_) = false;
+  bool residency_budget_exceeded_ ABSL_GUARDED_BY(residency_mutex_) = false;
 };
 
 class GpuInferenceContextMetal : public GpuInferenceContext {
