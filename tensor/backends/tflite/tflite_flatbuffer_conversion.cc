@@ -513,9 +513,16 @@ absl::Status ModelFactory::Build() {
                 DebugInfo(tensor)));
           }
           // Block quantization scales and zero points are passed as tensors.
-          std::vector<fp16_t> scales_f16(bwq->scales.begin(),
-                                         bwq->scales.end());
-          auto scale_buffer = OwningCpuBuffer::Copy<Type::kFP16>(scales_f16);
+          // Deduplicate scale buffers across subgraphs sharing the same
+          // quantized weight tensor. Key by shared_ptr (not raw pointer) so
+          // released graphs cannot cause address reuse collisions.
+          std::shared_ptr<Buffer>& scale_buffer =
+              blockwise_scale_buffers_[tensor_info.quantization];
+          if (!scale_buffer) {
+            std::vector<fp16_t> scales_f16(bwq->scales.begin(),
+                                           bwq->scales.end());
+            scale_buffer = OwningCpuBuffer::Copy<Type::kFP16>(scales_f16);
+          }
           auto [it, inserted] =
               buffers_.insert({scale_buffer, BufferSerializationInfo{}});
           if (inserted) {
