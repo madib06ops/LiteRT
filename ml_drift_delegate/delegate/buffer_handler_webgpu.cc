@@ -22,6 +22,7 @@
 
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "ml_drift/webgpu/buffer.h"  // from @ml_drift
 #include "ml_drift/webgpu/spatial_tensor.h"  // from @ml_drift
@@ -35,6 +36,7 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/runtime/tensor_buffer_lockstate.h"
 #include "ml_drift_delegate/delegate/buffer_handler_utils.h"
+#include "ml_drift_delegate/delegate/webgpu_oom_check.h"
 
 #ifdef __EMSCRIPTEN__
 #include <webgpu/webgpu.h>  // IWYU pragma: export
@@ -60,6 +62,16 @@ struct WebGpuMemoryInfo : public HwMemoryInfo {
   WGPUQueue queue;
 };
 
+LiteRtStatus MapWebGpuAllocationError(const absl::Status& status) {
+  if (absl::IsResourceExhausted(status)) {
+    return kLiteRtStatusErrorMemoryAllocationFailure;
+  }
+  if (absl::IsInvalidArgument(status)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  return kLiteRtStatusErrorRuntimeFailure;
+}
+
 }  // namespace
 
 LiteRtStatus LiteRtCreateWebGpuMemory(LiteRtGpuDeviceId device_id,
@@ -68,6 +80,11 @@ LiteRtStatus LiteRtCreateWebGpuMemory(LiteRtGpuDeviceId device_id,
                                       LiteRtTensorBufferType buffer_type,
                                       size_t bytes, size_t packed_bytes,
                                       HwMemoryInfoPtr* webgpu_memory_info) {
+  if (device_id == nullptr || tensor_type == nullptr ||
+      webgpu_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
   int fp16_scale = IsGpuFloat16Memory(buffer_type) ? 2 : 1;
   auto tensor_desc =
       ::litert::ml_drift::CreateTensorDescriptor(*tensor_type, buffer_type);
@@ -82,9 +99,6 @@ LiteRtStatus LiteRtCreateWebGpuMemory(LiteRtGpuDeviceId device_id,
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  if (device_id == nullptr) {
-    return kLiteRtStatusErrorInvalidArgument;
-  }
   WGPUDevice wgpu_device = static_cast<WGPUDevice>(device_id);
   wgpu::Device device(wgpu_device);
   auto memory_info = std::make_unique<WebGpuMemoryInfo>(
@@ -97,8 +111,20 @@ LiteRtStatus LiteRtCreateWebGpuMemory(LiteRtGpuDeviceId device_id,
                        .lock_state = LockState::kUnlocked,
                        .device = wgpu_device,
                        .queue = static_cast<WGPUQueue>(queue_id)});
-  LITERT_RETURN_IF_ERROR(::ml_drift::webgpu::CreateTensor(
-      device, *tensor_desc, &memory_info->wgpu_tensor));
+  {
+    ::litert::ml_drift::ScopedWebGpuOomCheck oom_check(device);
+    LITERT_RETURN_IF_ERROR(::ml_drift::webgpu::CreateTensor(
+        device, *tensor_desc, &memory_info->wgpu_tensor));
+    if (absl::Status oom_status = oom_check.Check("LiteRtCreateWebGpuMemory");
+        !oom_status.ok()) {
+      ABSL_LOG(ERROR) << oom_status;
+      memory_info->wgpu_tensor.Release();
+#if !defined(__EMSCRIPTEN__)
+      device.Tick();
+#endif
+      return MapWebGpuAllocationError(oom_status);
+    }
+  }
 
   // Returns `SpatialTensor*` as the `memory_handle`.
   memory_info->memory_handle = &memory_info->wgpu_tensor;
@@ -116,7 +142,20 @@ LiteRtStatus LiteRtDestroyWebGpuMemory(HwMemoryInfoPtr hw_memory_info) {
   if (memory_info->host_memory != nullptr) {
     litert_aligned_free(memory_info->host_memory);
   }
+#if !defined(__EMSCRIPTEN__)
+  // Hold a strong wgpu::Device reference across delete so ticking remains safe
+  // even if memory_info->wgpu_tensor held the last reference to the device.
+  wgpu::Device device(memory_info->device);
+  const bool owns_tensor = memory_info->owns_tensor;
+#endif
   delete memory_info;
+#if !defined(__EMSCRIPTEN__)
+  // Tick Dawn after destroying owned buffers/textures so deferred
+  // VkDeviceMemory releases complete before subsequent allocations.
+  if (owns_tensor && device) {
+    device.Tick();
+  }
+#endif
   return kLiteRtStatusOk;
 }
 
@@ -237,9 +276,22 @@ LiteRtStatus LiteRtClearWebGpuMemory(HwMemoryInfoPtr hw_memory_info) {
   } else if (auto texture = gpu_tensor.GetTextureHandle(); texture) {
     // Use a temporary buffer to copy zeros as the texture is not configured as
     // a rendering target.
-    temp_buffer = ml_drift::webgpu::CreateBuffer(
-        device, wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst,
-        memory_info->packed_bytes);
+    {
+      ::litert::ml_drift::ScopedWebGpuOomCheck oom_check(device);
+      temp_buffer = ml_drift::webgpu::CreateBuffer(
+          device, wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst,
+          memory_info->packed_bytes);
+      if (absl::Status oom_status = oom_check.Check("LiteRtClearWebGpuMemory");
+          !oom_status.ok() || !temp_buffer.GetMemoryHandle()) {
+        ABSL_LOG(ERROR) << (oom_status.ok()
+                                ? absl::ResourceExhaustedError(
+                                      "LiteRtClearWebGpuMemory: failed to "
+                                      "allocate temporary buffer.")
+                                : oom_status);
+        return oom_status.ok() ? kLiteRtStatusErrorMemoryAllocationFailure
+                               : MapWebGpuAllocationError(oom_status);
+      }
+    }
     command_encoder.ClearBuffer(temp_buffer.GetMemoryHandle());
     wgpu::TexelCopyBufferInfo src{
         .layout =
@@ -270,7 +322,8 @@ LiteRtStatus LiteRtImportWebGpuMemory(LiteRtGpuDeviceId device_id,
                                       HwMemoryHandle hw_buffer_handle,
                                       size_t bytes, size_t packed_bytes,
                                       HwMemoryInfoPtr* hw_memory_info) {
-  if (hw_buffer_handle == nullptr || hw_memory_info == nullptr) {
+  if (device_id == nullptr || tensor_type == nullptr ||
+      hw_buffer_handle == nullptr || hw_memory_info == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
 
@@ -280,10 +333,6 @@ LiteRtStatus LiteRtImportWebGpuMemory(LiteRtGpuDeviceId device_id,
     ABSL_LOG(ERROR) << "Failed to create tensor descriptor for import: "
                     << tensor_desc.status();
     return kLiteRtStatusErrorUnsupported;
-  }
-
-  if (device_id == nullptr) {
-    return kLiteRtStatusErrorInvalidArgument;
   }
 
   auto memory_info = std::make_unique<WebGpuMemoryInfo>(

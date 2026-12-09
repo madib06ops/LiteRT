@@ -34,7 +34,6 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
-#include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
@@ -68,8 +67,10 @@
 #include "ml_drift_delegate/delegate/shared_memory_manager/graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager_webgpu.h"
+#include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager_webgpu_common.h"
 #include "ml_drift_delegate/delegate/shared_webgpu_env.h"
 #include "ml_drift_delegate/delegate/unowned_tensor_desc.h"
+#include "ml_drift_delegate/delegate/webgpu_oom_check.h"
 #include "tflite/c/common.h"
 
 #ifdef __EMSCRIPTEN__
@@ -132,21 +133,6 @@ std::optional<::ml_drift::ValueId> FindMappedOutput(
   return std::nullopt;
 }
 #endif  // __EMSCRIPTEN__
-
-std::vector<std::shared_ptr<absl::Notification>> GetAsyncUploadNotifications(
-    const ::ml_drift::CreateGpuModelInfo& create_info) {
-  std::vector<std::shared_ptr<absl::Notification>> notifications;
-#ifndef __EMSCRIPTEN__
-  for (const auto& [_, tensor] : create_info.external_immutable_tensors) {
-    auto* notified_tensor =
-        dynamic_cast<const ::ml_drift::webgpu::NotifiedTensor*>(tensor);
-    if (notified_tensor && notified_tensor->upload_notification()) {
-      notifications.push_back(notified_tensor->upload_notification());
-    }
-  }
-#endif  // __EMSCRIPTEN__
-  return notifications;
-}
 
 }  // namespace
 
@@ -287,7 +273,13 @@ GpuBackendWebGpu::PrepareWeightsInBatch(
         op_infos) {
   auto* webgpu_weights_manager =
       static_cast<::ml_drift::webgpu::WebGpuWeightsManager*>(weights_manager);
-  return webgpu_weights_manager->PrepareWeightsInBatch(*env_, op_infos);
+  auto result = webgpu_weights_manager->PrepareWeightsInBatch(*env_, op_infos);
+#if !defined(__EMSCRIPTEN__)
+  // Promptly reclaim VkDeviceMemory from temporary source tensors destroyed
+  // during the batch before the next batch allocates.
+  env_->device().Tick();
+#endif
+  return result;
 }
 
 absl::StatusOr<absl::flat_hash_map<
@@ -387,8 +379,18 @@ absl::Status GpuBackendWebGpu::UpdateSpatialTensor(
        desc.GetDataType() == ::ml_drift::DataType::kFloat32)) {
     ::ml_drift::TensorDescriptor desc_no_data;
     desc.CopyWithoutData(&desc_no_data);
-    ABSL_RETURN_IF_ERROR(
-        wgpu_tensor->CreateFromDescriptor(env_->device(), desc_no_data));
+    {
+      ScopedWebGpuOomCheck oom_check(env_->device());
+      ABSL_RETURN_IF_ERROR(
+          wgpu_tensor->CreateFromDescriptor(env_->device(), desc_no_data));
+      if (absl::Status oom_status =
+              oom_check.Check("GpuBackendWebGpu::UpdateSpatialTensor");
+          !oom_status.ok()) {
+        wgpu_tensor->Release();
+        env_->device().Tick();
+        return oom_status;
+      }
+    }
 
     return ::ml_drift::CopyBufferToBuffer(env_, desc, page_adjusted_offset,
                                           std::move(release_data_callback),
@@ -397,7 +399,18 @@ absl::Status GpuBackendWebGpu::UpdateSpatialTensor(
 #endif  // __APPLE__
 
   // By default, use the generic path.
-  return wgpu_tensor->CreateFromDescriptor(env_->device(), desc);
+  ScopedWebGpuOomCheck oom_check(env_->device());
+  ABSL_RETURN_IF_ERROR(wgpu_tensor->CreateFromDescriptor(env_->device(), desc));
+  if (absl::Status oom_status =
+          oom_check.Check("GpuBackendWebGpu::UpdateSpatialTensor");
+      !oom_status.ok()) {
+    wgpu_tensor->Release();
+#if !defined(__EMSCRIPTEN__)
+    env_->device().Tick();
+#endif
+    return oom_status;
+  }
+  return absl::OkStatus();
 }
 
 absl::Status GpuBackendWebGpu::ReleaseSpatialTensorMemory(
@@ -420,8 +433,19 @@ GpuBackendWebGpu::CreateIOBufferWithSize(::ml_drift::DataType data_type,
                                          size_t size, bool input) {
   size_t size_aligned =
       ::ml_drift::AlignByN(size, ::ml_drift::SizeOf(data_type) * 4);
-  auto wgpu_buffer =
-      ::ml_drift::webgpu::CreateBufferStorage(env_->device(), size_aligned);
+  ::ml_drift::webgpu::Buffer wgpu_buffer;
+  {
+    ScopedWebGpuOomCheck oom_check(env_->device());
+    wgpu_buffer =
+        ::ml_drift::webgpu::CreateBufferStorage(env_->device(), size_aligned);
+    ABSL_RETURN_IF_ERROR(
+        oom_check.Check("GpuBackendWebGpu::CreateIOBufferWithSize"));
+  }
+  if (!wgpu_buffer.GetMemoryHandle()) {
+    return absl::ResourceExhaustedError(
+        "GpuBackendWebGpu::CreateIOBufferWithSize: failed to allocate storage "
+        "buffer.");
+  }
   if (input) {
     return std::make_unique<GpuIOBufferWebGpu>(this, std::move(wgpu_buffer));
   }
@@ -430,10 +454,33 @@ GpuBackendWebGpu::CreateIOBufferWithSize(::ml_drift::DataType data_type,
       .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
       .size = size_aligned,
   };
+  wgpu::Buffer mappable_wgpu_buffer;
+  {
+    ScopedWebGpuOomCheck oom_check(env_->device());
+    mappable_wgpu_buffer = env_->device().CreateBuffer(&mappable_buffer_desc);
+    if (absl::Status oom_status =
+            oom_check.Check("GpuBackendWebGpu::CreateIOBufferWithSize");
+        !oom_status.ok()) {
+      wgpu_buffer.GetMemoryHandle().Destroy();
+#if !defined(__EMSCRIPTEN__)
+      env_->device().Tick();
+#endif
+      return oom_status;
+    }
+  }
+  if (!mappable_wgpu_buffer) {
+    wgpu_buffer.GetMemoryHandle().Destroy();
+#if !defined(__EMSCRIPTEN__)
+    env_->device().Tick();
+#endif
+    return absl::ResourceExhaustedError(
+        "GpuBackendWebGpu::CreateIOBufferWithSize: failed to allocate mappable "
+        "buffer.");
+  }
   auto buffer = std::make_unique<GpuIOBufferWebGpu>(
       this, std::move(wgpu_buffer),
       std::make_unique<::ml_drift::webgpu::Buffer>(
-          env_->device().CreateBuffer(&mappable_buffer_desc), size_aligned));
+          std::move(mappable_wgpu_buffer), size_aligned));
   return std::move(buffer);
 }
 
@@ -459,6 +506,23 @@ GpuBackendWebGpu::CreateBuffer2TensorConverter(
                                                         std::move(converter));
 }
 
+std::vector<GpuInferenceContextWebGpu::AsyncUpload>
+GpuInferenceContextWebGpu::CollectAsyncUploads(
+    const ::ml_drift::CreateGpuModelInfo& create_info) {
+  std::vector<AsyncUpload> uploads;
+#ifndef __EMSCRIPTEN__
+  for (const auto& [_, tensor] : create_info.external_immutable_tensors) {
+    auto* notified_tensor =
+        dynamic_cast<const ::ml_drift::webgpu::NotifiedTensor*>(tensor);
+    if (notified_tensor && notified_tensor->upload_notification()) {
+      uploads.push_back(AsyncUpload{notified_tensor->upload_notification(),
+                                    notified_tensor->upload_status()});
+    }
+  }
+#endif  // __EMSCRIPTEN__
+  return uploads;
+}
+
 GpuInferenceContextWebGpu::GpuInferenceContextWebGpu(
     GpuBackendWebGpu* backend,
     ::ml_drift::webgpu::MemoryManager* memory_manager,
@@ -469,7 +533,7 @@ GpuInferenceContextWebGpu::GpuInferenceContextWebGpu(
                ? std::make_unique<::ml_drift::webgpu::InferenceContext>(
                      memory_manager)
                : std::make_unique<::ml_drift::webgpu::InferenceContext>()),
-      async_upload_notifications_(GetAsyncUploadNotifications(create_info)),
+      async_uploads_(CollectAsyncUploads(create_info)),
       next_command_buffers_(num_steps_of_command_buffer_preparations),
       num_nodes_per_command_encoder_(kNumNodesPerCommandEncoder) {}
 
@@ -665,11 +729,17 @@ absl::Status GpuInferenceContextWebGpu::PrepareCommandBuffersFromCached(
 }
 
 absl::Status GpuInferenceContextWebGpu::Dispatch() {
-  // Waits for async upload notifications notified.
-  for (auto& notification : async_upload_notifications_) {
-    notification->WaitForNotification();
+  // Wait for all async weight uploads before checking errors so no worker is
+  // left running with dangling references.
+  for (auto& upload : async_uploads_) {
+    upload.notification->WaitForNotification();
+    if (async_upload_error_.ok() && upload.status != nullptr &&
+        !upload.status->ok()) {
+      async_upload_error_ = *upload.status;
+    }
   }
-  async_upload_notifications_.clear();
+  async_uploads_.clear();
+  ABSL_RETURN_IF_ERROR(async_upload_error_);
 
   std::vector<wgpu::CommandBuffer> command_buffers;
   ABSL_RETURN_IF_ERROR(PrepareCommandBuffersFromCached(command_buffers));
